@@ -1,0 +1,21 @@
+# Model weights and build artifacts (downloaded/built by `whisper-mac install`)
+*.bin
+*.bin.part
+build/
+whisper.cpp/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local audio / transcripts used while testing
+*.wav
+*.mp3
+*.m4a
+*.srt
+response.json
+
+# Logs and OS noise
+*.log
+.DS_Store
+.env

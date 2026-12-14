@@ -1,0 +1,438 @@
+#!/bin/bash
+# whisper-mac — local Whisper transcription server for Apple Silicon Macs.
+#
+# whisper.cpp + ggml-large-v3-turbo on the Metal GPU, exposed as an
+# OpenAI-compatible POST /v1/audio/transcriptions endpoint, with launchd
+# autostart so it comes up at login.
+#
+# Usage: whisper-mac <install|start|stop|status|doctor|uninstall-autostart>
+#
+# Environment overrides:
+#   WHISPER_CPP_DIR   where whisper.cpp lives   (default: ~/whisper.cpp)
+#   WHISPER_MAC_HOST  bind address              (default: 127.0.0.1)
+#   WHISPER_MAC_PORT  port                      (default: 8080)
+#   WHISPER_MAC_MODEL model file name           (default: ggml-large-v3-turbo.bin)
+#
+# SECURITY: whisper-server has NO authentication. Anyone who can reach the
+# port can use it. Keep the default 127.0.0.1 bind, or bind 0.0.0.0 only on
+# a trusted LAN / Tailscale network. Never expose the port to the internet.
+set -euo pipefail
+
+VERSION="0.1.0"
+LABEL="local.whisper-mac-server"
+WHISPER_CPP_DIR="${WHISPER_CPP_DIR:-$HOME/whisper.cpp}"
+HOST="${WHISPER_MAC_HOST:-127.0.0.1}"
+PORT="${WHISPER_MAC_PORT:-8080}"
+MODEL_NAME="${WHISPER_MAC_MODEL:-ggml-large-v3-turbo.bin}"
+MODEL_PATH="$WHISPER_CPP_DIR/models/$MODEL_NAME"
+SERVER_BIN="$WHISPER_CPP_DIR/build/bin/whisper-server"
+CLI_BIN="$WHISPER_CPP_DIR/build/bin/whisper-cli"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOG_FILE="$HOME/Library/Logs/whisper-mac-server.log"
+MODEL_URL_HF="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$MODEL_NAME"
+MODEL_URL_MIRROR="https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/$MODEL_NAME"
+
+info() { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+whisper-mac $VERSION — local Whisper transcription server for Mac
+
+Usage: whisper-mac <command>
+
+Commands:
+  install              Install whisper.cpp + model, set up launchd
+                       autostart, start the service and self-test it
+  start                Start the service (via launchd)
+  stop                 Stop the service for now (autostart stays;
+                       it will come back at next login)
+  status               Show whether the service is loaded and listening
+  doctor               Check the environment and installation
+  uninstall-autostart  Remove the launchd autostart (keeps model/files)
+  version              Print version
+  help                 Show this help
+
+Environment overrides:
+  WHISPER_CPP_DIR    whisper.cpp location (default: ~/whisper.cpp)
+  WHISPER_MAC_HOST   bind address (default: 127.0.0.1; use 0.0.0.0 only
+                     on a trusted LAN/Tailscale — there is NO auth)
+  WHISPER_MAC_PORT   port (default: 8080)
+  WHISPER_MAC_MODEL  model file (default: ggml-large-v3-turbo.bin)
+EOF
+}
+
+require_macos() {
+  if [ "$(uname -s)" != "Darwin" ]; then
+    die "whisper-mac targets macOS (Apple Silicon). This machine is $(uname -s); nothing to do here. See the README for the macOS quickstart."
+  fi
+}
+
+check_arch() {
+  local arch
+  arch="$(uname -m)"
+  if [ "$arch" != "arm64" ]; then
+    warn "this Mac reports architecture '$arch', not arm64 (Apple Silicon)."
+    warn "whisper.cpp may still build, but Metal GPU acceleration and the"
+    warn "speed figures in the README assume Apple Silicon. Continuing."
+  fi
+}
+
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+default_threads() {
+  local n
+  n="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  case "$n" in ''|*[!0-9]*) n=4 ;; esac
+  if [ "$n" -gt 8 ]; then n=8; fi
+  if [ "$n" -lt 1 ]; then n=1; fi
+  printf '%s' "$n"
+}
+
+# --- launchd helpers (modern bootstrap/bootout, legacy load/unload fallback)
+
+launchd_domain() { printf 'gui/%s' "$(id -u)"; }
+
+service_loaded() {
+  launchctl list 2>/dev/null | grep -q "$LABEL"
+}
+
+service_load() {
+  [ -f "$PLIST" ] || die "no autostart plist at $PLIST — run: whisper-mac install"
+  if service_loaded; then
+    launchctl kickstart -k "$(launchd_domain)/$LABEL" 2>/dev/null \
+      || launchctl start "$LABEL" 2>/dev/null || true
+  else
+    launchctl bootstrap "$(launchd_domain)" "$PLIST" 2>/dev/null \
+      || launchctl load "$PLIST"
+    launchctl kickstart "$(launchd_domain)/$LABEL" 2>/dev/null \
+      || launchctl start "$LABEL" 2>/dev/null || true
+  fi
+}
+
+service_unload() {
+  launchctl bootout "$(launchd_domain)/$LABEL" 2>/dev/null \
+    || launchctl unload "$PLIST" 2>/dev/null || true
+}
+
+port_listening() {
+  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1
+}
+
+wait_for_port() {
+  local i
+  for i in $(seq 1 30); do
+    if port_listening; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+
+self_test() {
+  local sample="$WHISPER_CPP_DIR/samples/jfk.wav"
+  info "Self-test: POST http://127.0.0.1:$PORT/v1/audio/transcriptions"
+  if ! wait_for_port; then
+    warn "nothing is listening on port $PORT after 60s."
+    warn "Check the log: $LOG_FILE"
+    return 1
+  fi
+  if [ -f "$sample" ]; then
+    # Note: no --convert is used anywhere. wav/mp3 decode natively;
+    # --convert breaks under launchd (its PATH lacks Homebrew ffmpeg).
+    # Convert m4a to wav/mp3 before sending.
+    curl -sS --max-time 180 "http://127.0.0.1:$PORT/v1/audio/transcriptions" \
+      -F file=@"$sample" \
+      -F model=whisper-1 \
+      -F language=en \
+      -F response_format=verbose_json | head -c 500
+    echo
+    info "If you see JSON with \"text\" and \"segments\" above, it works."
+  else
+    info "Port $PORT is listening (sample file not found, skipped POST test)."
+  fi
+}
+
+# --- install steps -----------------------------------------------------------
+
+check_prerequisites() {
+  info "== Checking prerequisites =="
+  if ! xcode-select -p >/dev/null 2>&1; then
+    die "Xcode Command Line Tools not found. Run: xcode-select --install  then re-run install."
+  fi
+  local missing=()
+  local tool
+  for tool in git cmake ffmpeg curl; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      info "ok: $tool"
+    else
+      missing+=("$tool")
+    fi
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    if command -v brew >/dev/null 2>&1; then
+      info "Installing missing tools via Homebrew: ${missing[*]}"
+      brew install "${missing[@]}"
+    else
+      die "missing tools: ${missing[*]}. Install Homebrew (https://brew.sh) then run: brew install ${missing[*]}"
+    fi
+  fi
+}
+
+clone_or_update() {
+  info "== whisper.cpp source =="
+  if [ -d "$WHISPER_CPP_DIR/.git" ]; then
+    info "Found existing checkout: $WHISPER_CPP_DIR"
+    git -C "$WHISPER_CPP_DIR" pull --ff-only || warn "git pull failed; continuing with the existing checkout."
+  elif [ -e "$WHISPER_CPP_DIR" ]; then
+    die "$WHISPER_CPP_DIR exists but is not a git checkout. Move it aside or set WHISPER_CPP_DIR to another path."
+  else
+    git clone https://github.com/ggml-org/whisper.cpp.git "$WHISPER_CPP_DIR"
+  fi
+}
+
+download_model() {
+  info "== Model: $MODEL_NAME =="
+  mkdir -p "$WHISPER_CPP_DIR/models"
+  if [ -f "$MODEL_PATH" ]; then
+    local size
+    size="$(stat -f%z "$MODEL_PATH" 2>/dev/null || echo 0)"
+    # large-v3-turbo is ~1.6 GB; anything tiny is a truncated download.
+    if [ "$size" -gt 100000000 ]; then
+      info "Model already present ($(du -h "$MODEL_PATH" | cut -f1)): $MODEL_PATH"
+      return 0
+    fi
+    warn "existing model file looks truncated ($size bytes); re-downloading."
+    rm -f "$MODEL_PATH"
+  fi
+  local part="$MODEL_PATH.part"
+  info "Downloading (~1.6 GB for large-v3-turbo) from HuggingFace..."
+  if ! curl -L --fail --retry 3 -C - -o "$part" "$MODEL_URL_HF"; then
+    warn "HuggingFace download failed; trying the hf-mirror.com fallback..."
+    curl -L --fail --retry 3 -C - -o "$part" "$MODEL_URL_MIRROR" \
+      || die "model download failed from both HuggingFace and hf-mirror.com. Check your network and re-run install (the partial file is kept for resume)."
+  fi
+  mv "$part" "$MODEL_PATH"
+  info "Model saved: $MODEL_PATH ($(du -h "$MODEL_PATH" | cut -f1))"
+}
+
+build_whisper() {
+  info "== Building whisper.cpp (Metal GPU is the macOS default) =="
+  # Some Command Line Tools installs point clang's C++ header search path at
+  # an empty directory while the headers live in the SDK, which breaks the
+  # build. Pinning SDKROOT + the include path avoids that.
+  local sdkroot=""
+  if [ -d /Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk ]; then
+    sdkroot=/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk
+  else
+    sdkroot="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  fi
+  if [ -n "$sdkroot" ]; then
+    export SDKROOT="$sdkroot"
+    cmake -S "$WHISPER_CPP_DIR" -B "$WHISPER_CPP_DIR/build" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_OSX_SYSROOT="$sdkroot" \
+      -DCMAKE_CXX_FLAGS="-I $sdkroot/usr/include/c++/v1"
+  else
+    cmake -S "$WHISPER_CPP_DIR" -B "$WHISPER_CPP_DIR/build" \
+      -DCMAKE_BUILD_TYPE=Release
+  fi
+  cmake --build "$WHISPER_CPP_DIR/build" -j --config Release
+  [ -x "$SERVER_BIN" ] || die "build finished but $SERVER_BIN is missing."
+  [ -x "$CLI_BIN" ] || die "build finished but $CLI_BIN is missing."
+  info "Built: $SERVER_BIN"
+}
+
+write_plist() {
+  info "== launchd autostart =="
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  local threads
+  threads="$(default_threads)"
+  # Paths are generated for the current user — nothing is hardcoded.
+  # Deliberately NO --convert and NO caffeinate wrapper: wav/mp3 decode
+  # natively, and --convert fails under launchd because its PATH has no
+  # Homebrew ffmpeg. Convert m4a to wav/mp3 before sending instead.
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(xml_escape "$SERVER_BIN")</string>
+    <string>-m</string>
+    <string>$(xml_escape "$MODEL_PATH")</string>
+    <string>--host</string>
+    <string>$(xml_escape "$HOST")</string>
+    <string>--port</string>
+    <string>$PORT</string>
+    <string>--threads</string>
+    <string>$threads</string>
+    <string>--inference-path</string>
+    <string>/v1/audio/transcriptions</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>$(xml_escape "$LOG_FILE")</string>
+  <key>StandardErrorPath</key>
+  <string>$(xml_escape "$LOG_FILE")</string>
+</dict>
+</plist>
+EOF
+  plutil -lint "$PLIST" >/dev/null || die "generated plist failed plutil -lint: $PLIST"
+  info "Wrote $PLIST (bind $HOST:$PORT, $threads threads)"
+  if [ "$HOST" != "127.0.0.1" ] && [ "$HOST" != "localhost" ]; then
+    warn "binding $HOST — whisper-server has NO authentication."
+    warn "Only do this on a trusted LAN/Tailscale network, never the public internet."
+  fi
+}
+
+cmd_install() {
+  require_macos
+  check_arch
+  info "whisper-mac install — whisper.cpp + $MODEL_NAME on Metal"
+  check_prerequisites
+  clone_or_update
+  download_model
+  build_whisper
+  write_plist
+  # Reload so a re-run of install picks up the fresh plist.
+  service_unload
+  service_load
+  self_test
+  info ""
+  info "Done. The service starts automatically at login."
+  info "Endpoint: http://127.0.0.1:$PORT/v1/audio/transcriptions"
+  info "Try it:   curl http://127.0.0.1:$PORT/v1/audio/transcriptions -F file=@talk.mp3 -F model=whisper-1 -F language=zh -F response_format=verbose_json"
+  info "Manage:   whisper-mac status | stop | start | doctor"
+}
+
+cmd_start() {
+  require_macos
+  [ -x "$SERVER_BIN" ] || die "whisper-server not built yet — run: whisper-mac install"
+  service_load
+  if wait_for_port; then
+    info "Started. Listening on $HOST:$PORT (log: $LOG_FILE)"
+  else
+    warn "service loaded but port $PORT is not listening yet; check $LOG_FILE"
+  fi
+}
+
+cmd_stop() {
+  require_macos
+  service_unload
+  sleep 2
+  if port_listening; then
+    warn "port $PORT is still listening — something else may be using it:"
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN || true
+  else
+    info "Stopped. Note: autostart is still installed, so it will start"
+    info "again at next login. Remove it with: whisper-mac uninstall-autostart"
+  fi
+}
+
+cmd_status() {
+  require_macos
+  if service_loaded; then
+    info "launchd: loaded ($LABEL)"
+    launchctl list | grep "$LABEL" || true
+  else
+    info "launchd: not loaded"
+  fi
+  if port_listening; then
+    info "port $PORT: listening"
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN || true
+  else
+    info "port $PORT: not listening"
+  fi
+  info "endpoint: http://127.0.0.1:$PORT/v1/audio/transcriptions"
+  info "log: $LOG_FILE"
+}
+
+cmd_doctor() {
+  require_macos
+  local problems=0
+  check() { # check <label> <ok:0/1> <hint>
+    if [ "$2" -eq 0 ]; then
+      info "ok:   $1"
+    else
+      info "FAIL: $1 — $3"
+      problems=$((problems + 1))
+    fi
+  }
+  info "whisper-mac doctor ($VERSION)"
+  [ "$(uname -m)" = "arm64" ]; check "Apple Silicon (arm64)" $? "architecture is $(uname -m); Metal speed assumes arm64"
+  xcode-select -p >/dev/null 2>&1; check "Xcode Command Line Tools" $? "run: xcode-select --install"
+  local tool
+  for tool in git cmake ffmpeg curl; do
+    command -v "$tool" >/dev/null 2>&1; check "$tool in PATH" $? "run: brew install $tool"
+  done
+  [ -d "$WHISPER_CPP_DIR" ]; check "whisper.cpp dir ($WHISPER_CPP_DIR)" $? "run: whisper-mac install"
+  [ -x "$SERVER_BIN" ]; check "whisper-server binary" $? "run: whisper-mac install"
+  if [ -f "$MODEL_PATH" ]; then
+    local size
+    size="$(stat -f%z "$MODEL_PATH" 2>/dev/null || echo 0)"
+    [ "$size" -gt 100000000 ]; check "model $MODEL_NAME ($(du -h "$MODEL_PATH" | cut -f1))" $? "model file looks truncated; re-run install"
+  else
+    check "model $MODEL_NAME" 1 "missing at $MODEL_PATH; run: whisper-mac install"
+  fi
+  if [ -f "$PLIST" ]; then
+    plutil -lint "$PLIST" >/dev/null 2>&1; check "autostart plist valid" $? "re-run: whisper-mac install"
+  else
+    check "autostart plist" 1 "missing; run: whisper-mac install"
+  fi
+  service_loaded; check "service loaded in launchd" $? "run: whisper-mac start"
+  port_listening; check "port $PORT listening" $? "run: whisper-mac start, then check $LOG_FILE"
+  if [ "$problems" -eq 0 ]; then
+    info "All checks passed."
+  else
+    info "$problems check(s) failed — see hints above."
+    return 1
+  fi
+}
+
+cmd_uninstall_autostart() {
+  require_macos
+  service_unload
+  if [ -f "$PLIST" ]; then
+    rm -f "$PLIST"
+    info "Removed autostart plist: $PLIST"
+  else
+    info "No autostart plist found; nothing to remove."
+  fi
+  info "whisper.cpp and the model were kept at $WHISPER_CPP_DIR."
+  info "Delete that folder manually if you want them gone too."
+}
+
+main() {
+  local cmd="${1:-help}"
+  case "$cmd" in
+    install)             cmd_install ;;
+    start)               cmd_start ;;
+    stop)                cmd_stop ;;
+    status)              cmd_status ;;
+    doctor)              cmd_doctor ;;
+    uninstall-autostart) cmd_uninstall_autostart ;;
+    version|--version|-V) info "whisper-mac $VERSION" ;;
+    help|--help|-h)      usage ;;
+    *)
+      warn "unknown command: $cmd"
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
